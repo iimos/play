@@ -47,8 +47,64 @@ const klineStyle = {
 const ZEBRA_PANE_COLOR = 'rgba(0, 0, 0, 0.04)'
 const CANDLE_PANE_ID = 'candle_pane'
 const X_AXIS_PANE_ID = 'x_axis_pane'
+// Класс «водяного знака» — крупной подписи с названием индикатора справа.
+const PANE_WATERMARK_CLASS = 'pane-watermark'
 
-function applyPanesZebra(chart: Chart): void {
+// Кегль подписи: короткие названия («VOL», «Спред VWAP») читаются крупно,
+// длинные (SQL-выражения метрик) уменьшаются, чтобы влезть в панель.
+function paneWatermarkFontSize (text: string): number {
+  if (text.length <= 16) return 26
+  if (text.length <= 24) return 22
+  if (text.length <= 36) return 18
+  if (text.length <= 56) return 15
+  return 13
+}
+
+// Крупная полупрозрачная подпись в правой части панели. Штатные легенды
+// klinecharts видны только под курсором, а взгляд обычно прикован к правому
+// краю графика (последние свечи) — подпись отвечает на вопрос «что это за
+// панель», не требуя наводить мышь. Подпись — обычный DOM-элемент поверх
+// канваса, поэтому не мешает событиям (pointer-events: none).
+function setPaneWatermark (chart: Chart, paneId: string, text: string): void {
+  const dom = chart.getDom(paneId, 'main')
+  if (dom == null) return
+  let el = dom.querySelector<HTMLElement>(`.${PANE_WATERMARK_CLASS}`)
+  if (text === '') {
+    el?.remove()
+    return
+  }
+  if (el == null) {
+    el = document.createElement('div')
+    el.className = PANE_WATERMARK_CLASS
+    Object.assign(el.style, {
+      position: 'absolute',
+      right: '16px',
+      top: '50%',
+      transform: 'translateY(-50%)',
+      maxWidth: '75%',
+      pointerEvents: 'none',
+      userSelect: 'none',
+      whiteSpace: 'nowrap',
+      overflow: 'hidden',
+      textOverflow: 'ellipsis',
+      textAlign: 'right',
+      lineHeight: '1.1',
+      fontWeight: '600',
+      letterSpacing: '0.02em',
+      color: 'rgba(0, 0, 0, 0.08)',
+    })
+    dom.appendChild(el)
+  }
+  if (el.textContent !== text) {
+    el.textContent = text
+    el.style.fontSize = `${paneWatermarkFontSize(text)}px`
+  }
+}
+
+// Подложка-«зебра» + подписи панелей. Вызывается при любом изменении состава
+// панелей (включение/выключение индикаторов, метрики, смена тикера/интервала)
+// и при перетаскивании панелей.
+function refreshPaneDecorations (chart: Chart): void {
   const panes = (chart.getPaneOptions() as PaneOptions[])
     .filter(pane => pane.id !== X_AXIS_PANE_ID)
     .sort((a, b) => a.order - b.order)
@@ -57,13 +113,22 @@ function applyPanesZebra(chart: Chart): void {
     // Позиция 'root' — вся панель целиком (график + ось Y), чтобы полоса
     // выглядела цельной, а не обрывалась на оси.
     const dom = chart.getDom(pane.id, 'root')
-    if (dom == null) continue
     if (pane.id === CANDLE_PANE_ID) {
-      dom.style.backgroundColor = ''
+      if (dom != null) dom.style.backgroundColor = ''
+      setPaneWatermark(chart, pane.id, '')
       continue
     }
-    dom.style.backgroundColor = indicatorIndex % 2 === 0 ? ZEBRA_PANE_COLOR : ''
+    if (dom != null) {
+      dom.style.backgroundColor = indicatorIndex % 2 === 0 ? ZEBRA_PANE_COLOR : ''
+    }
     indicatorIndex++
+    // Название берём у индикатора панели (shortName задан при регистрации),
+    // поэтому подпись автоматически появляется и у SQL-метрик, и у профиля
+    // объёма — без дублирования списка имён в коде.
+    const names = chart.getIndicators({ paneId: pane.id })
+      .map(indicator => indicator.shortName || indicator.name)
+      .filter(name => name !== '')
+    setPaneWatermark(chart, pane.id, names.join(' · '))
   }
 }
 
@@ -1651,10 +1716,11 @@ export default function ChartType () {
     chart.current?.subscribeAction('onVisibleRangeChange', resyncVisibleHighlights)
 
     // Панели можно перетаскивать (меняется порядок) — пересобираем «зебру»,
-    // чтобы полосатость всегда чередовалась сверху вниз.
+    // чтобы полосатость всегда чередовалась сверху вниз, а подписи оставались
+    // при своих панелях.
     const onPaneDrag = () => {
       if (cancelled || !chart.current) return
-      applyPanesZebra(chart.current)
+      refreshPaneDecorations(chart.current)
     }
     chart.current?.subscribeAction('onPaneDrag', onPaneDrag)
 
@@ -2071,8 +2137,9 @@ export default function ChartType () {
         c.createIndicator({ name: f.indicatorName, paneId: f.paneId })
       }
     }
-    // Состав панелей изменился — заново раскрашиваем «зебру».
-    applyPanesZebra(c)
+    // Состав панелей изменился — заново раскрашиваем «зебру» и обновляем
+    // подписи с названиями индикаторов.
+    refreshPaneDecorations(c)
   }, [enabled, oiAvailable, constituentsOIAvailable, ticker, interval, metrics, showVolumeProfile])
 
   // Синхронизация настроек профиля объёма и принудительная перерисовка чарта

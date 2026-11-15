@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useState, useRef } from 'react'
-import { Chart, init, dispose, registerIndicator, registerOverlay, CandleTooltipLegendsCustomCallback, Period, TooltipLegend, Point, OverlayEvent } from 'klinecharts'
+import { Chart, init, dispose, registerIndicator, registerOverlay, CandleTooltipLegendsCustomCallback, Period, TooltipLegend, Point, OverlayEvent, PaneOptions } from 'klinecharts'
 import Layout from '../Layout'
 import TickerSelector from './TickerSelector'
 import { fetchCandles, fetchLatestTime, fetchMetric, fetchMarketShares, IntervalType, SuperCandle, fetchFizOI, resolveFutoiTicker, resolveSecGroup, SEC_GROUP_TO_TABLE, FutOIData, FutOISource, FizOIResult, MetricPoint, isGapBar, mapRealBars, realBars, intervalMs } from '../data/index'
@@ -37,6 +37,34 @@ const klineStyle = {
       },
     },
   },
+}
+
+// «Зебра» панелей: все панели прозрачные, поэтому на белом фоне соседние
+// индикаторные графики визуально сливаются. Красим подложку каждой второй
+// панели в едва заметный серый — канвас панели прозрачный (очищается
+// clearRect), так что цвет контейнера виден и не мешает рисованию.
+// Панель свечей всегда остаётся белой, индикаторные панели чередуются.
+const ZEBRA_PANE_COLOR = 'rgba(0, 0, 0, 0.04)'
+const CANDLE_PANE_ID = 'candle_pane'
+const X_AXIS_PANE_ID = 'x_axis_pane'
+
+function applyPanesZebra(chart: Chart): void {
+  const panes = (chart.getPaneOptions() as PaneOptions[])
+    .filter(pane => pane.id !== X_AXIS_PANE_ID)
+    .sort((a, b) => a.order - b.order)
+  let indicatorIndex = 0
+  for (const pane of panes) {
+    // Позиция 'root' — вся панель целиком (график + ось Y), чтобы полоса
+    // выглядела цельной, а не обрывалась на оси.
+    const dom = chart.getDom(pane.id, 'root')
+    if (dom == null) continue
+    if (pane.id === CANDLE_PANE_ID) {
+      dom.style.backgroundColor = ''
+      continue
+    }
+    dom.style.backgroundColor = indicatorIndex % 2 === 0 ? ZEBRA_PANE_COLOR : ''
+    indicatorIndex++
+  }
 }
 
 type VolumeIndicatorId = 'VOL' | 'volume_bs' | 'volume_bs_cum' | 'oi' | 'oi_const' | 'fiz_imbalance' | 'pr_vwap_spread'
@@ -1622,6 +1650,14 @@ export default function ChartType () {
     }
     chart.current?.subscribeAction('onVisibleRangeChange', resyncVisibleHighlights)
 
+    // Панели можно перетаскивать (меняется порядок) — пересобираем «зебру»,
+    // чтобы полосатость всегда чередовалась сверху вниз.
+    const onPaneDrag = () => {
+      if (cancelled || !chart.current) return
+      applyPanesZebra(chart.current)
+    }
+    chart.current?.subscribeAction('onPaneDrag', onPaneDrag)
+
     // Всплывашки при наведении: профиль объёма (если показан) и подсветка
     // «тяжёлой» свечи. Оба обрабатываются независимо, чтобы одно не глушило
     // другое.
@@ -1983,6 +2019,7 @@ export default function ChartType () {
       refreshLevelsRef.current = () => {}
       if (chart.current) {
         chart.current.unsubscribeAction('onVisibleRangeChange', resyncVisibleHighlights)
+        chart.current.unsubscribeAction('onPaneDrag', onPaneDrag)
         chart.current.unsubscribeAction('onCrosshairChange', onCrosshairChange)
         dispose(chart.current)
         chart.current = null
@@ -2034,6 +2071,8 @@ export default function ChartType () {
         c.createIndicator({ name: f.indicatorName, paneId: f.paneId })
       }
     }
+    // Состав панелей изменился — заново раскрашиваем «зебру».
+    applyPanesZebra(c)
   }, [enabled, oiAvailable, constituentsOIAvailable, ticker, interval, metrics, showVolumeProfile])
 
   // Синхронизация настроек профиля объёма и принудительная перерисовка чарта

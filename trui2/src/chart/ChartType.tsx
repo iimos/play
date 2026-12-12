@@ -1,8 +1,8 @@
 import React, { useEffect, useLayoutEffect, useState, useRef } from 'react'
-import { Chart, init, dispose, registerIndicator, registerOverlay, CandleTooltipLegendsCustomCallback, Period, TooltipLegend, Point, OverlayEvent, PaneOptions } from 'klinecharts'
+import { Chart, init, dispose, registerIndicator, registerOverlay, CandleTooltipLegendsCustomCallback, Period, TooltipLegend, Point, OverlayEvent, OverlayFigure, PaneOptions } from 'klinecharts'
 import Layout from '../Layout'
 import TickerSelector from './TickerSelector'
-import { fetchCandles, fetchLatestTime, fetchMetric, fetchMarketShares, IntervalType, SuperCandle, fetchFizOI, resolveFutoiTicker, resolveSecGroup, SEC_GROUP_TO_TABLE, FutOIData, FutOISource, FizOIResult, MetricPoint, isGapBar, mapRealBars, realBars, intervalMs } from '../data/index'
+import { fetchCandles, fetchLatestTime, fetchMetric, fetchMarketShares, IntervalType, SuperCandle, fetchFizOI, fetchFuturesExpirations, FuturesExpiration, resolveFutoiTicker, resolveSecGroup, SEC_GROUP_TO_TABLE, FutOIData, FutOISource, FizOIResult, MetricPoint, isGapBar, mapRealBars, realBars, intervalMs } from '../data/index'
 import { makeMetricIndicator, MetricIndicatorSpec, setMetricValues, appendMetricValues, clearMetricValues, removeMetricValues } from './metricIndicator'
 import {
   volumeProfileConfig, isVolumeProfileInterval, hitTestVolumeProfile, VpBarHit,
@@ -200,6 +200,17 @@ interface FizOISeries {
 let fizOIOwn: FizOISeries = { map: new Map(), daily: [], dailyMode: false }
 // OI акций, входящих в индекс (взвешенно) — отдельный ряд для индикатора fiz_oi_const.
 let fizOIConst: FizOISeries = { map: new Map(), daily: [], dailyMode: false }
+
+// Даты экспирации фьючерсов, чей ОИ нарисован на графике. own — собственные
+// фьючерсы инструмента (панели «Открытый интерес» и «Дисбаланс ОИ»), const —
+// фьючерсы бумаг, входящих в индекс (панель «ОИ акций индекса»). Метки помогают
+// читать скачки ОИ: в день экспирации ближней серии позиции перетекают в
+// следующую. Заполняется из tr.security_info (last_tradedate).
+let ownExpirations: FuturesExpiration[] = []
+let constExpirations: FuturesExpiration[] = []
+
+// Показывать ли метки экспираций (чекбокс в меню).
+let expirationsEnabled = true
 
 // Текущий интервал графика — нужен calc-функции volume_bs_cum, чтобы выбрать
 // период накопления (торговый день МСК на внутридневных, неделя на дневках).
@@ -819,6 +830,64 @@ registerOverlay({
   },
 })
 
+// Вертикальная метка даты экспирации фьючерса: пунктирная линия на всю высоту
+// панели ОИ и подпись контракта у верхнего края. Один оверлей рисует все метки
+// панели: points — даты, extendData — подписи (по одной на точку).
+const EXPIRATION_LABEL_MIN_GAP = 56 // px: при мелком зуме подписи идут через одну
+
+registerOverlay<string[]>({
+  name: 'expirationMarkers',
+  totalStep: 1,
+  needDefaultPointFigure: false,
+  needDefaultXAxisFigure: false,
+  needDefaultYAxisFigure: false,
+  createPointFigures: ({ chart, coordinates, overlay, bounding }) => {
+    if (coordinates.length === 0) {
+      return []
+    }
+    const labels: string[] = Array.isArray(overlay.extendData) ? overlay.extendData : []
+    // Точка — центр бара; экспирация начинается с границы дня, поэтому сдвигаем
+    // линию к левому краю бара (как разделитель периодов).
+    const halfBar = chart.getBarSpace().halfBar
+    // Линия живёт ровно на высоту панели ОИ, к которой привязан оверлей.
+    const figures: OverlayFigure[] = []
+    let lastLabelX = -Infinity
+    for (let i = 0; i < coordinates.length; i++) {
+      const x = coordinates[i].x - halfBar
+      figures.push({
+        type: 'line',
+        attrs: {
+          coordinates: [
+            { x, y: 0 },
+            { x, y: bounding.height },
+          ],
+        },
+        styles: { style: 'dashed', color: 'rgba(25, 118, 210, 0.55)', size: 1, dashedValue: [3, 3] },
+        ignoreEvent: true,
+      })
+      const label = labels[i] ?? ''
+      if (label !== '' && x - lastLabelX >= EXPIRATION_LABEL_MIN_GAP) {
+        lastLabelX = x
+        figures.push({
+          type: 'text',
+          attrs: { x: x + 2, y: 4, text: label, align: 'left', baseline: 'top' },
+          styles: {
+            color: '#1565C0',
+            size: 10,
+            backgroundColor: 'rgba(255, 255, 255, 0.78)',
+            paddingLeft: 2,
+            paddingRight: 2,
+            paddingTop: 1,
+            paddingBottom: 1,
+          },
+          ignoreEvent: true,
+        })
+      }
+    }
+    return figures
+  },
+})
+
 // Полупрозрачная заливка выходных. Один оверлей рисует все участки: точки идут
 // парами (начало, конец) на каждый выходной участок.
 registerOverlay({
@@ -1089,6 +1158,131 @@ function syncPeriodSeparators(chart: Chart, createdSeparators: Set<number>) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Метки дат экспирации фьючерсов на панелях ОИ
+// ---------------------------------------------------------------------------
+
+// Сливает новые даты экспирации в накопитель окна (по ключу дата+контракт):
+// история подгружается вперёд, и старые метки должны оставаться на месте.
+function mergeExpirations(target: FuturesExpiration[], fresh: FuturesExpiration[]): FuturesExpiration[] {
+  if (fresh.length === 0) {
+    return target
+  }
+  const byKey = new Map<string, FuturesExpiration>()
+  for (const m of target) byKey.set(`${m.date}|${m.secid}`, m)
+  for (const m of fresh) byKey.set(`${m.date}|${m.secid}`, m)
+  return Array.from(byKey.values()).sort(
+    (a, b) => a.date.localeCompare(b.date) || a.secid.localeCompare(b.secid),
+  )
+}
+
+// Подпись метки. У собственных фьючерсов — имя контракта ('MIX-12.25'), у бумаг
+// индекса в один день истекает несколько десятков контрактов, поэтому там —
+// их количество.
+function expirationLabel(marks: FuturesExpiration[], kind: 'own' | 'const'): string {
+  if (kind === 'const') {
+    const n = new Set(marks.map(m => m.secid)).size
+    return n === 1 ? marks[0].shortname : `эксп. ${n} фьюч.`
+  }
+  return Array.from(new Set(marks.map(m => m.shortname))).join(', ')
+}
+
+// Панели, на которых размечаются экспирации, и какой ряд ОИ они показывают:
+// fiz_oi и fiz_imbalance — собственный ОИ инструмента, fiz_oi_const — ОИ бумаг
+// индекса (у них свои, более редкие по смыслу даты).
+const EXPIRATION_PANES: Array<{ paneId: string; kind: 'own' | 'const' }> = [
+  { paneId: 'pane_oi', kind: 'own' },
+  { paneId: 'pane_fiz_imbalance', kind: 'own' },
+  { paneId: 'pane_oi_const', kind: 'const' },
+]
+
+interface ExpirationOverlayState {
+  id: string
+  // Ключ набора точек: если не изменился, оверлей не трогаем (иначе лишняя
+  // перерисовка всего чарта на каждом тике опроса).
+  key: string
+}
+
+// Привязка дат экспирации к барам: линия ставится на первый реальный бар дня
+// экспирации — дальше видно, как позиции ближней серии перетекают в следующую.
+// Бары-разрывы пропускаем (линия на синтетическом баре висела бы в пустоте),
+// даты старше загруженного окна — тоже.
+function snapExpirations(
+  chart: Chart,
+  marks: FuturesExpiration[],
+  kind: 'own' | 'const',
+): { points: Array<{ timestamp: number }>, labels: string[] } {
+  const dataList = chart.getDataList() as SuperCandle[]
+  const points: Array<{ timestamp: number }> = []
+  const groups: FuturesExpiration[][] = []
+  const firstReal = dataList.find(c => !isGapBar(c))
+  if (firstReal == null) {
+    return { points, labels: [] }
+  }
+  const firstDate = mskDateKey(firstReal.timestamp)
+  let cursor = 0
+  for (const mark of marks) {
+    if (mark.date < firstDate) continue
+    while (cursor < dataList.length) {
+      const bar = dataList[cursor]
+      if (!isGapBar(bar) && mskDateKey(bar.timestamp) >= mark.date) break
+      cursor++
+    }
+    if (cursor >= dataList.length) break
+    const ts = dataList[cursor].timestamp
+    if (points.length > 0 && points[points.length - 1].timestamp === ts) {
+      groups[groups.length - 1].push(mark)
+    } else {
+      points.push({ timestamp: ts })
+      groups.push([mark])
+    }
+  }
+  return { points, labels: groups.map(g => expirationLabel(g, kind)) }
+}
+
+// Перерисовывает метки экспираций на панелях ОИ. Панели появляются и исчезают
+// вместе с индикаторами, поэтому вызовов два: после загрузки/догрузки данных и
+// при переключении индикаторов.
+function syncExpirationMarkers(chart: Chart, state: Map<string, ExpirationOverlayState>) {
+  for (const pane of EXPIRATION_PANES) {
+    const entry = state.get(pane.paneId)
+    const marks = pane.kind === 'const' ? constExpirations : ownExpirations
+    const active = expirationsEnabled
+      && marks.length > 0
+      && chart.getIndicators({ paneId: pane.paneId }).length > 0
+    const snapped = active ? snapExpirations(chart, marks, pane.kind) : { points: [], labels: [] }
+    if (snapped.points.length === 0) {
+      if (entry != null) {
+        chart.removeOverlay({ id: entry.id })
+        state.delete(pane.paneId)
+      }
+      continue
+    }
+    const key = snapped.points.map((p, i) => `${p.timestamp}|${snapped.labels[i]}`).join(';')
+    if (entry != null && entry.key === key) {
+      continue
+    }
+    if (entry != null) {
+      const updated = chart.overrideOverlay({ id: entry.id, points: snapped.points, extendData: snapped.labels })
+      if (updated) {
+        state.set(pane.paneId, { id: entry.id, key })
+        continue
+      }
+      state.delete(pane.paneId)
+    }
+    const id = chart.createOverlay({
+      name: 'expirationMarkers',
+      paneId: pane.paneId,
+      points: snapped.points,
+      extendData: snapped.labels,
+      lock: true,
+    }) as string | null
+    if (id != null) {
+      state.set(pane.paneId, { id, key })
+    }
+  }
+}
+
 // Выходной ли календарный день с номером d (дней от эпохи; UTC-полночь этого
 // номера совпадает с датой МСК).
 function isWeekendDayNumber(d: number): boolean {
@@ -1243,6 +1437,8 @@ export default function ChartType () {
   const [shareThresholdText, setShareThresholdText] = useState(String(DEFAULT_SHARE_THRESHOLD * 100))
   // Daily Volume Profile: показ профиля и его настройки.
   const [showVolumeProfile, setShowVolumeProfile] = useState(false)
+  // Метки дат экспирации фьючерсов на панелях ОИ.
+  const [showExpirations, setShowExpirations] = useState(true)
   const [vpRowSize, setVpRowSize] = useState<VpRowSize>('auto')
   const [vpValueAreaPct, setVpValueAreaPct] = useState(volumeProfileConfig.valueAreaPct)
   const [vpValueAreaText, setVpValueAreaText] = useState(String(volumeProfileConfig.valueAreaPct))
@@ -1273,6 +1469,8 @@ export default function ChartType () {
   // (futoiConstSourcesRef). Пустой массив — соответствующего ОИ нет.
   const futoiOwnSourcesRef = useRef<FutOISource[]>([])
   const futoiConstSourcesRef = useRef<FutOISource[]>([])
+  // Оверлеи меток экспирации по панелям ОИ (paneId -> оверлей и ключ точек).
+  const expirationOverlaysRef = useRef(new Map<string, ExpirationOverlayState>())
   // Значения, читаемые из колбэков чарта, которые не пересоздаются при смене
   // состояния (включена ли подсветка, порог доли рынка 0..1).
   const highlightVolumeRef = useRef(highlightVolume)
@@ -1640,6 +1838,9 @@ export default function ChartType () {
     fizOIConst = { map: new Map(), daily: [], dailyMode: false }
     futoiOwnSourcesRef.current = []
     futoiConstSourcesRef.current = []
+    ownExpirations = []
+    constExpirations = []
+    expirationOverlaysRef.current = new Map()
     marketShares = new Map()
     highlightTimes = new Set()
     volumeBaseline = new Map()
@@ -1796,6 +1997,28 @@ export default function ChartType () {
     }
     chart.current?.subscribeAction('onCrosshairChange', onCrosshairChange)
 
+    // Даты экспирации фьючерсов для разметки панелей ОИ. Не критичны для самих
+    // данных: ошибка здесь не должна ломать загрузку ОИ, поэтому только лог.
+    // После подгрузки метки перерисовываются (сам ряд ОИ к этому моменту уже
+    // известен).
+    async function loadExpirations(sources: FutOISource[], till: Date, kind: 'own' | 'const', bars?: number) {
+      if (sources.length === 0) return
+      try {
+        const list = await fetchFuturesExpirations(sources, till, interval, bars)
+        if (cancelled || list.length === 0) return
+        if (kind === 'own') {
+          ownExpirations = mergeExpirations(ownExpirations, list)
+        } else {
+          constExpirations = mergeExpirations(constExpirations, list)
+        }
+        if (chart.current) {
+          syncExpirationMarkers(chart.current, expirationOverlaysRef.current)
+        }
+      } catch (error) {
+        console.error('Ошибка загрузки дат экспирации:', error)
+      }
+    }
+
     // Загружаем OI физлиц для диапазона и резолвим источники FUTOI (для init-загрузки).
     // Две независимые группы: собственный ОИ инструмента и ОИ бумаг индекса.
     async function loadOI(till: Date, candles: SuperCandle[]) {
@@ -1804,6 +2027,9 @@ export default function ChartType () {
       if (cancelled) return
       futoiOwnSourcesRef.current = resolution.own
       futoiConstSourcesRef.current = resolution.constituents
+      // Разметку тянем параллельно с ОИ, не задерживая его загрузку.
+      loadExpirations(resolution.own, till, 'own')
+      loadExpirations(resolution.constituents, till, 'const')
       if (resolution.own.length > 0) {
         const oiResult = await fetchFizOI(resolution.own, till, interval)
         if (cancelled) return
@@ -1831,6 +2057,8 @@ export default function ChartType () {
     // Докрутка OI вперёд при подгрузке истории (bars ограничивает окно при
     // периодическом обновлении). Оба ряда — в отдельных try/catch.
     async function loadOIForward(till: Date, bars?: number) {
+      loadExpirations(futoiOwnSourcesRef.current, till, 'own', bars)
+      loadExpirations(futoiConstSourcesRef.current, till, 'const', bars)
       if (futoiOwnSourcesRef.current.length > 0) {
         try {
           const oiResult = await fetchFizOI(futoiOwnSourcesRef.current, till, interval, bars)
@@ -1936,6 +2164,7 @@ export default function ChartType () {
                 if (chart.current) {
                   syncPeriodSeparators(chart.current, createdSeparators)
                   syncWeekendHighlights(chart.current, weekendHighlightStateRef.current)
+                  syncExpirationMarkers(chart.current, expirationOverlaysRef.current)
                 }
                 refreshVolumeHighlights()
                 refreshLevels()
@@ -1965,6 +2194,7 @@ export default function ChartType () {
                 if (chart.current) {
                   syncPeriodSeparators(chart.current, createdSeparators)
                   syncWeekendHighlights(chart.current, weekendHighlightStateRef.current)
+                  syncExpirationMarkers(chart.current, expirationOverlaysRef.current)
                 }
                 refreshVolumeHighlights()
                 refreshLevels()
@@ -2059,6 +2289,7 @@ export default function ChartType () {
               }
               syncPeriodSeparators(c, createdSeparators)
               syncWeekendHighlights(c, weekendHighlightStateRef.current)
+              syncExpirationMarkers(c, expirationOverlaysRef.current)
             }
             refreshVolumeHighlights()
             refreshLevels()
@@ -2107,6 +2338,14 @@ export default function ChartType () {
     }
   }, [highlightVolume, shareThresholdPct, ticker, interval])
 
+  // Показ/скрытие меток экспирации на панелях ОИ.
+  useEffect(() => {
+    expirationsEnabled = showExpirations
+    const c = chart.current
+    if (!c) return
+    syncExpirationMarkers(c, expirationOverlaysRef.current)
+  }, [showExpirations, ticker, interval])
+
   // Синхронизация индикаторов с чартом: для каждого включённого индикатора
   // держим свою панель, для выключенного — убираем панель.
   useEffect(() => {
@@ -2138,8 +2377,10 @@ export default function ChartType () {
       }
     }
     // Состав панелей изменился — заново раскрашиваем «зебру» и обновляем
-    // подписи с названиями индикаторов.
+    // подписи с названиями индикаторов. Метки экспираций привязаны к панелям
+    // ОИ, поэтому их тоже перерисовываем.
     refreshPaneDecorations(c)
+    syncExpirationMarkers(c, expirationOverlaysRef.current)
   }, [enabled, oiAvailable, constituentsOIAvailable, ticker, interval, metrics, showVolumeProfile])
 
   // Синхронизация настроек профиля объёма и принудительная перерисовка чарта
@@ -2186,6 +2427,17 @@ export default function ChartType () {
             onChange={_ => setHighlightVolume(v => !v)}
           />
           <span style={{ paddingLeft: 4 }}>Подсветка объёма</span>
+        </label>
+        <label
+          style={{ marginLeft: 8, display: 'inline-flex', alignItems: 'center', cursor: 'pointer' }}
+          title="Вертикальные метки дат экспирации фьючерсов на панелях ОИ: в эти дни позиции ближней серии перетекают в следующую и ОИ меняется скачком"
+        >
+          <input
+            type="checkbox"
+            checked={showExpirations}
+            onChange={_ => setShowExpirations(v => !v)}
+          />
+          <span style={{ paddingLeft: 4 }}>Экспирации</span>
         </label>
         <label
           style={{

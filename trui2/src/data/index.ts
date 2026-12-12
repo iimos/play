@@ -689,6 +689,78 @@ async function resolveIndexConstituentSources(indexid: string): Promise<FutOISou
   return sources
 }
 
+// ---------------------------------------------------------------------------
+// Даты экспирации фьючерсов (разметка на индикаторах ОИ)
+// ---------------------------------------------------------------------------
+
+// Серия фьючерсов, истекающая в окне графика.
+export interface FuturesExpiration {
+  // Начало дня последней торговли по МСК (timestamp полуночи МСК).
+  timestamp: number
+  // Последний торговый день контракта, YYYY-MM-DD (МСК). Сравнивается со
+  // строковыми ключами дат баров на графике (mskDateKey).
+  date: string
+  // Контракт: secid ('MXZ5') и короткое имя ('MIX-12.25').
+  secid: string
+  shortname: string
+}
+
+// Дата по МСК (YYYY-MM-DD) для SQL-литералов: клиент может жить в любой
+// таймзоне, а сервер и график — в МСК.
+const mskDateParts = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'Europe/Moscow',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+})
+
+function mskDateLiteral(d: Date): string {
+  const parts = mskDateParts.formatToParts(d)
+  const get = (type: string) => parts.find(p => p.type === type)?.value ?? '00'
+  return `${get('year')}-${get('month')}-${get('day')}`
+}
+
+// Даты экспирации всех серий фьючерсов по источникам ОИ, попадающие в окно
+// графика [till - bars, till]. Для индекса это серии MIX/RTS, для бумаги —
+// серии её фьючерса. Бессрочные контракты (last_tradedate = 2100-01-01) в окно
+// не попадают и отсекаются сами. Живёт по тем же правилам окна, что и
+// fetchFizOI, чтобы метки совпадали с загруженным рядом ОИ.
+export async function fetchFuturesExpirations(
+  sources: FutOISource[],
+  till: Date,
+  interval: string,
+  bars = 6000,
+): Promise<FuturesExpiration[]> {
+  const assets = Array.from(new Set(
+    sources.map(s => s.asset).filter((a): a is string => a != null),
+  ))
+  if (assets.length === 0) {
+    return []
+  }
+  const from = windowFrom(till, interval, bars)
+  const res = await clickhouse.query({
+    query: `
+      select secid, shortname, toString(last_tradedate) date
+      from tr.security_info FINAL
+      where sec_group = 'futures_forts'
+        and asset_code in (${assets.map(a => `'${a.replace(/'/g, "''")}'`).join(', ')})
+        and last_tradedate >= toDate('${mskDateLiteral(from)}')
+        and last_tradedate <= toDate('${mskDateLiteral(till)}')
+      order by last_tradedate, secid
+    `,
+    format: "JSONEachRow",
+  })
+  const rows: any[] = await res.json()
+  return rows
+    .filter(row => typeof row.date === 'string' && row.date !== '')
+    .map(row => ({
+      timestamp: parseMskTime(String(row.date)),
+      date: String(row.date),
+      secid: String(row.secid),
+      shortname: String(row.shortname ?? row.secid),
+    }))
+}
+
 // Схлопывает источники с одинаковым тикером FUTOI, суммируя веса: один и тот же
 // фьючерс может прийти от нескольких бумаг (напр. обыкновенная и привилегированная
 // с общим базовым активом), и учитывать его в агрегате дважды нельзя.

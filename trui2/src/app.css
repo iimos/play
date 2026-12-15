@@ -1,9 +1,278 @@
+.app-shell {
+  min-height: 100vh;
+  background-color: #F5F6F7;
+}
+
+.app-nav {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 20px;
+  background-color: #FFFFFF;
+  border-bottom: 1px solid #E3E5E8;
+  position: sticky;
+  top: 0;
+  z-index: 100;
+}
+
+.app-nav-brand {
+  margin-right: 16px;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: .04em;
+  color: #1677FF;
+}
+
+.app-nav-tab {
+  cursor: pointer;
+  border: none;
+  background: transparent;
+  padding: 6px 14px;
+  border-radius: 4px;
+  font-size: 13px;
+  color: #606060;
+}
+
+.app-nav-tab:hover {
+  background-color: #F0F2F5;
+  color: #252525;
+}
+
+.app-nav-tab.active {
+  background-color: #1677FF;
+  color: #FFFFFF;
+}
+
 .app {
   display: flex;
   flex-direction: row;
   justify-content: center;
   flex-wrap: wrap;
   padding: 15px;
+}
+
+/* --- Скринер акций --- */
+.app .screener {
+  display: flex;
+  flex-direction: column;
+  margin: 15px;
+  padding: 16px;
+  border-radius: 2px;
+  box-shadow: 0 2px 4px rgba(0, 0, 0, .3);
+  background-color: #FFFFFF;
+  width: 100%;
+  min-width: 0;
+}
+
+.app .screener-header {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-bottom: 10px;
+}
+
+.app .screener-title {
+  margin: 0;
+  color: #252525;
+  font-size: 17px;
+}
+
+.app .screener-subtitle {
+  font-size: 12px;
+  color: #909090;
+}
+
+.app .screener-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-bottom: 10px;
+  font-size: 12px;
+  color: #606060;
+}
+
+.app .screener-periods {
+  display: inline-flex;
+  border: 1px solid #D9DCE1;
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.app .screener-periods button {
+  cursor: pointer;
+  border: none;
+  border-right: 1px solid #D9DCE1;
+  background-color: #FFFFFF;
+  padding: 5px 12px;
+  font-size: 12px;
+  color: #606060;
+}
+
+.app .screener-periods button:last-child {
+  border-right: none;
+}
+
+.app .screener-periods button:hover {
+  background-color: #F0F2F5;
+}
+
+.app .screener-periods button.active {
+  background-color: #1677FF;
+  color: #FFFFFF;
+}
+
+.app .screener-search {
+  height: 26px;
+  width: 260px;
+  max-width: 100%;
+  padding: 0 8px;
+  border: 1px solid #D9DCE1;
+  border-radius: 4px;
+  font-size: 12px;
+}
+
+.app .screener-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.app .screener-filter input,
+.app .screener-filter select {
+  height: 26px;
+  border: 1px solid #D9DCE1;
+  border-radius: 4px;
+  font-size: 12px;
+  padding: 0 4px;
+  box-sizing: border-box;
+}
+
+.app .screener-refresh {
+  cursor: pointer;
+  background-color: #1677FF;
+  border: none;
+  border-radius: 4px;
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+  color: #FFFFFF;
+}
+
+.app .screener-refresh:disabled {
+  opacity: .5;
+  cursor: default;
+}
+
+.app .screener-count {
+  margin-left: auto;
+  color: #909090;
+}
+
+.app .screener-error {
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  border-radius: 4px;
+  background-color: #FDECEA;
+  color: #D64541;
+  font-size: 12px;
+}
+
+.app .screener-table-wrap {
+  overflow: auto;
+  max-height: calc(100vh - 230px);
+  border: 1px solid #ECEEF1;
+  border-radius: 4px;
+}
+
+.app .screener-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.app .screener-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background-color: #F7F8FA;
+  border-bottom: 1px solid #E3E5E8;
+  padding: 8px 10px;
+  font-weight: 600;
+  color: #606060;
+  text-align: right;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.app .screener-table thead th.screener-col-ticker,
+.app .screener-table thead th.screener-col-idx {
+  text-align: left;
+}
+
+.app .screener-table thead th:not(.screener-col-idx) {
+  cursor: pointer;
+}
+
+.app .screener-table thead th:not(.screener-col-idx):hover {
+  background-color: #EFF1F4;
+}
+
+.app .screener-table tbody td {
+  padding: 6px 10px;
+  border-bottom: 1px solid #F2F3F5;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.app .screener-table tbody td.screener-col-idx,
+.app .screener-table tbody td.screener-col-ticker {
+  text-align: left;
+}
+
+.app .screener-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.app .screener-row {
+  cursor: pointer;
+}
+
+.app .screener-row:hover {
+  background-color: #F3F8FF;
+}
+
+.app .screener-col-idx {
+  width: 36px;
+  color: #A6ACB5;
+}
+
+.app .screener-col-ticker {
+  min-width: 170px;
+}
+
+.app .screener-ticker {
+  font-weight: 600;
+  color: #252525;
+}
+
+.app .screener-name {
+  padding-left: 8px;
+  color: #909090;
+}
+
+.app .screener-empty {
+  padding: 24px 10px;
+  text-align: center;
+  color: #909090;
+}
+
+.app .screener-hint {
+  padding-top: 8px;
+  font-size: 11px;
+  color: #A6ACB5;
 }
 
 .app .k-line-chart-container {

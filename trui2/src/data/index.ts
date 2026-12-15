@@ -1228,6 +1228,152 @@ export async function fetchSecurities(): Promise<Security[]> {
   }))
 }
 
+// ---------------------------------------------------------------------------
+// Скринер акций
+// ---------------------------------------------------------------------------
+
+// Период агрегации в скринере. Окно всегда заканчивается последним доступным
+// таймслотом super_eq, чтобы не зависеть от часов клиента.
+export type ScreenerPeriod = 'day' | 'week' | 'month'
+
+export interface ScreenerRow {
+  secid: string
+  shortname: string
+  name: string
+  emitentTitle: string
+  // Число знаков после запятой в цене (для форматирования в UI).
+  decimals: number
+  open: number
+  close: number
+  high: number
+  low: number
+  // Изменение цены за период (последняя цена к первой), %.
+  changePct: number
+  // Оборот за период, ₽.
+  turnover: number
+  volume: number
+  trades: number
+  // Оборот активных покупок/продаж, ₽.
+  buyTurnover: number
+  sellTurnover: number
+  // Нетто активных сделок (покупки − продажи), ₽.
+  netTurnover: number
+  // Доля покупок в обороте активных сделок, %.
+  buyShare: number
+  // Амплитуда периода: (high − low) / low, %.
+  amplitudePct: number
+  // Средневзвешенная цена за период: Σ(pr_vwap × vol) / Σvol, взвешено по
+  // объёму в лотах.
+  vwap: number
+}
+
+export interface ScreenerResult {
+  rows: ScreenerRow[]
+  // Границы окна агрегации (MSK, ms). null — в таблице нет данных.
+  periodStart: number | null
+  periodEnd: number | null
+}
+
+// Начало окна агрегации относительно последнего таймслота t_end.
+function screenerWindowStart(period: ScreenerPeriod): string {
+  switch (period) {
+    case 'day':
+      return `toStartOfInterval(t_end, interval '1 day')`
+    case 'week':
+      return `t_end - interval 7 day`
+    case 'month':
+      return `t_end - interval 30 day`
+  }
+}
+
+// Сводка по всем акциям (sec_group='stock_shares') за период: цена, изменение,
+// оборот, активность покупателей/продавцов, волатильность. Один запрос на всю
+// таблицу — сортировка и фильтры делаются на клиенте.
+export async function fetchStockScreener(period: ScreenerPeriod): Promise<ScreenerResult> {
+  const res = await clickhouse.query({
+    query: `
+with (select max(time) from tr.super_eq) as t_end
+select s.secid secid,
+       any(i.shortname) shortname,
+       any(i.name) name,
+       any(i.emitent_title) emitent_title,
+       any(i.decimals) decimals,
+       argMin(s.pr_open, s.time) open,
+       argMax(s.pr_close, s.time) close,
+       max(s.pr_high) high,
+       min(s.pr_low) low,
+       sum(s.val) turnover,
+       sum(s.vol) volume,
+       sum(s.trades) trades,
+       sum(s.val_b) val_b,
+       sum(s.val_s) val_s,
+       // pr_vwap = 0 у слотов без сделок (val/vol не определено): такие точки
+       // не должны ни тянуть цену вниз, ни набирать вес в знаменателе.
+       sumIf(toFloat64(s.pr_vwap) * s.vol, s.pr_vwap > 0) vwap_sum,
+       sumIf(s.vol, s.pr_vwap > 0) vwap_vol,
+       toString(min(s.time)) period_start,
+       toString(max(s.time)) period_end
+from tr.super_eq s
+join tr.security_info i final on i.secid = s.secid
+where s.secid in (select secid from tr.security_info final where sec_group = 'stock_shares')
+  and s.time >= ${screenerWindowStart(period)}
+  and s.time <= t_end
+  and s.pr_open > 0
+group by s.secid
+order by turnover desc`,
+    format: "JSONEachRow",
+  })
+  const raw: any[] = await res.json()
+  if (raw.length === 0) {
+    return { rows: [], periodStart: null, periodEnd: null }
+  }
+
+  const rows = raw.map(x => {
+    const open = Number(x.open)
+    const close = Number(x.close)
+    const high = Number(x.high)
+    const low = Number(x.low)
+    const turnover = Number(x.turnover)
+    const volume = Number(x.volume)
+    const buyTurnover = Number(x.val_b)
+    const sellTurnover = Number(x.val_s)
+    const activeTurnover = buyTurnover + sellTurnover
+    return {
+      secid: String(x.secid),
+      shortname: String(x.shortname ?? ''),
+      name: String(x.name ?? ''),
+      emitentTitle: String(x.emitent_title ?? ''),
+      decimals: Number(x.decimals ?? 2),
+      open,
+      close,
+      high,
+      low,
+      changePct: open > 0 ? (close / open - 1) * 100 : 0,
+      turnover,
+      volume,
+      trades: Number(x.trades),
+      buyTurnover,
+      sellTurnover,
+      netTurnover: buyTurnover - sellTurnover,
+      buyShare: activeTurnover > 0 ? buyTurnover / activeTurnover * 100 : 0,
+      amplitudePct: low > 0 ? (high - low) / low * 100 : 0,
+      // VWAP считаем как средневзвешенную по объёму (лота) цену pr_vwap, а не
+      // turnover/volume: vol в supercandles — лоты, поэтому val/vol даёт цену,
+      // умноженную на размер лота (у GAZP лот 10 → «VWAP» ≈ ×10). Если валидных
+      // pr_vwap за период нет вовсе, показываем последнюю цену, а не 0.
+      vwap: Number(x.vwap_vol) > 0 ? Number(x.vwap_sum) / Number(x.vwap_vol) : close,
+    } as ScreenerRow
+  })
+
+  // Границы окна — по лидеру оборота (первая строка): у разных бумаг набор
+  // таймслотов свой (пропуски, старт торгов), поэтому единого «окна» нет.
+  return {
+    rows,
+    periodStart: parseMskTime(String(raw[0].period_start)),
+    periodEnd: parseMskTime(String(raw[0].period_end)),
+  }
+}
+
 function interval2sql(interval: string): string {
   switch (interval) {
     case IntervalType.Minute:
